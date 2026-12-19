@@ -1,0 +1,35 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "vehicle-telemetry-pipeline"
+version = "0.1.0"
+description = "EV CAN bus simulator and telemetry decoder with E2E protection, timeout detection, and DTC tracking"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+dependencies = [
+    "python-can>=4.4",
+    "cantools>=39",
+    "msgpack>=1.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.5"]
+
+[project.scripts]
+vtp = "vtp.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vtp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]

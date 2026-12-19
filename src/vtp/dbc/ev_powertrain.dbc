@@ -1,0 +1,74 @@
+VERSION "1.0"
+
+
+NS_ :
+	CM_
+	BA_DEF_
+	BA_
+	VAL_
+	BA_DEF_DEF_
+
+BS_:
+
+BU_: VCU MCU BMS TCU
+
+
+BO_ 256 VCU_VehicleDynamics: 8 VCU
+ SG_ VehicleSpeed : 0|16@1+ (0.01,0) [0|300] "km/h" TCU
+ SG_ AccelPedalPos : 16|8@1+ (0.4,0) [0|100] "%" TCU
+ SG_ BrakePedalPressed : 24|1@1+ (1,0) [0|1] "" TCU
+ SG_ GearPosition : 25|3@1+ (1,0) [0|3] "" TCU
+ SG_ AliveCounter : 48|4@1+ (1,0) [0|15] "" TCU
+ SG_ Checksum : 56|8@1+ (1,0) [0|255] "" TCU
+
+BO_ 288 MCU_MotorStatus: 8 MCU
+ SG_ MotorSpeed : 0|16@1- (1,0) [-20000|20000] "rpm" TCU
+ SG_ MotorTorque : 16|16@1- (0.1,0) [-500|500] "Nm" TCU
+ SG_ MotorTemp : 32|8@1+ (1,-40) [-40|215] "degC" TCU
+ SG_ InverterTemp : 40|8@1+ (1,-40) [-40|215] "degC" TCU
+ SG_ AliveCounter : 48|4@1+ (1,0) [0|15] "" TCU
+ SG_ Checksum : 56|8@1+ (1,0) [0|255] "" TCU
+
+BO_ 512 BMS_PackStatus: 8 BMS
+ SG_ PackVoltage : 0|16@1+ (0.1,0) [0|1000] "V" TCU
+ SG_ PackCurrent : 16|16@1- (0.1,0) [-1000|1000] "A" TCU
+ SG_ StateOfCharge : 32|8@1+ (0.5,0) [0|100] "%" TCU
+ SG_ AliveCounter : 48|4@1+ (1,0) [0|15] "" TCU
+ SG_ Checksum : 56|8@1+ (1,0) [0|255] "" TCU
+
+BO_ 528 BMS_Thermal: 8 BMS
+ SG_ CellTempMax : 0|8@1+ (1,-40) [-40|215] "degC" TCU
+ SG_ CellTempMin : 8|8@1+ (1,-40) [-40|215] "degC" TCU
+ SG_ CoolantTemp : 16|8@1+ (1,-40) [-40|215] "degC" TCU
+ SG_ CellVoltageMin : 24|16@1+ (0.001,0) [0|5] "V" TCU
+ SG_ AliveCounter : 48|4@1+ (1,0) [0|15] "" TCU
+ SG_ Checksum : 56|8@1+ (1,0) [0|255] "" TCU
+
+BO_ 768 VCU_DiagStatus: 8 VCU
+ SG_ ActiveDTCCount : 0|8@1+ (1,0) [0|255] "" TCU
+ SG_ DTC1 : 8|16@1+ (1,0) [0|65535] "" TCU
+ SG_ DTC2 : 24|16@1+ (1,0) [0|65535] "" TCU
+ SG_ MalfunctionIndicator : 40|1@1+ (1,0) [0|1] "" TCU
+ SG_ AliveCounter : 48|4@1+ (1,0) [0|15] "" TCU
+ SG_ Checksum : 56|8@1+ (1,0) [0|255] "" TCU
+
+
+CM_ BU_ VCU "Vehicle Control Unit";
+CM_ BU_ MCU "Motor Control Unit (inverter)";
+CM_ BU_ BMS "Battery Management System";
+CM_ BU_ TCU "Telematics Control Unit - consumes everything and uploads to the cloud";
+CM_ SG_ 256 VehicleSpeed "Vehicle speed derived from wheel speed sensors";
+CM_ SG_ 288 MotorTorque "Positive = propulsion, negative = regenerative braking";
+CM_ SG_ 512 PackCurrent "Positive = discharge, negative = charge/regen";
+CM_ SG_ 768 DTC1 "SAE J2012 two-byte DTC encoding, e.g. 0x0A7E = P0A7E";
+CM_ SG_ 768 DTC2 "SAE J2012 two-byte DTC encoding";
+
+BA_DEF_ BO_ "GenMsgCycleTime" INT 0 65535;
+BA_DEF_DEF_ "GenMsgCycleTime" 0;
+BA_ "GenMsgCycleTime" BO_ 256 10;
+BA_ "GenMsgCycleTime" BO_ 288 10;
+BA_ "GenMsgCycleTime" BO_ 512 100;
+BA_ "GenMsgCycleTime" BO_ 528 100;
+BA_ "GenMsgCycleTime" BO_ 768 1000;
+
+VAL_ 256 GearPosition 0 "P" 1 "R" 2 "N" 3 "D" ;
