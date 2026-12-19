@@ -283,8 +283,9 @@ The tests cover:
 - Every Grafana panel query runs against a populated database, and the committed dashboard JSON matches
   the generator.
 
-CI runs on Ubuntu and Windows with Python 3.10 to 3.13 (pgserver has no 3.13 build yet, so the database
-tests are skipped on 3.13). A separate job runs `docker compose up` and
+CI runs on Ubuntu and Windows with Python 3.10 to 3.13, with the database tests pointed at the runner's own
+PostgreSQL through `VTP_TEST_PG_URL`. Locally they use pgserver instead, which has no Python 3.13 build yet,
+so on 3.13 they are skipped unless `VTP_TEST_PG_URL` is set. A separate job runs `docker compose up` and
 [`tests/test_stack.py`](tests/test_stack.py) against the real stack. That test stops the broker and
 restarts ingest, then checks for no lost batches, fault events in TimescaleDB, and the provisioned Grafana
 dashboard and datasource.

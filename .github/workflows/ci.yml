@@ -19,6 +19,20 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: python -m pip install -e ".[dev]"
+      # The runners ship PostgreSQL, so the database tests use it instead of pgserver, which has no
+      # Python 3.13 wheels and whose bundled initdb fails under the Windows runner's admin account.
+      - name: Start PostgreSQL (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo systemctl start postgresql.service
+          sudo -u postgres psql -c "ALTER USER postgres PASSWORD 'postgres'"
+          echo "VTP_TEST_PG_URL=postgresql://postgres:postgres@localhost:5432/postgres" >> "$GITHUB_ENV"
+      - name: Start PostgreSQL (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          Get-Service -Name postgresql* | Set-Service -StartupType Manual -Status Running
+          & "$env:PGBIN\pg_isready.exe" -h localhost -t 30
+          "VTP_TEST_PG_URL=postgresql://postgres:root@localhost:5432/postgres" >> $env:GITHUB_ENV
       - run: ruff check .
       - run: ruff format --check .
       - run: pytest -q

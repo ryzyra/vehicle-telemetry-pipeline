@@ -148,12 +148,17 @@ class _Broker:
             "listeners": {"default": {"type": "tcp", "bind": f"127.0.0.1:{port}"}},
             "plugins": {"amqtt.plugins.authentication.AnonymousAuthPlugin": {"allow_anonymous": True}},
         }
-        self._broker = Broker(config, loop=self._loop)
         ready = threading.Event()
+
+        async def start() -> None:
+            # Built inside the running loop: on Python 3.10, asyncio primitives created outside it
+            # bind to the main thread's loop and the broker's broadcast task then fails.
+            self._broker = Broker(config, loop=self._loop)
+            await self._broker.start()
 
         def run() -> None:
             asyncio.set_event_loop(self._loop)
-            self._loop.run_until_complete(self._broker.start())
+            self._loop.run_until_complete(start())
             ready.set()
             self._loop.run_forever()
 

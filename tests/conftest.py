@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import shutil
 import tempfile
 import uuid
@@ -9,9 +10,12 @@ import pytest
 
 @pytest.fixture(scope="session")
 def pg_server():
-    """An embedded PostgreSQL server (pgserver), started once per test session."""
-    pgserver = pytest.importorskip("pgserver")
+    """PostgreSQL for the database tests: ``VTP_TEST_PG_URL`` if set (CI), else embedded pgserver."""
     pytest.importorskip("psycopg")
+    if url := os.environ.get("VTP_TEST_PG_URL"):
+        yield url
+        return
+    pgserver = pytest.importorskip("pgserver")
     # Deliberately not under pytest's tmp_path: when run as an administrator, initdb on Windows
     # drops to a restricted token that cannot read pytest's temp root, and on Linux the Unix
     # socket path inside the data directory must stay short.

@@ -20,7 +20,7 @@ cloud = ["paho-mqtt>=2.0", "psycopg[binary]>=3.1"]
 # amqtt (in-process MQTT broker) and pgserver (embedded PostgreSQL) let the cloud tests run without Docker.
 dev = [
     "vehicle-telemetry-pipeline[cloud]", "pytest>=8", "ruff>=0.5", "amqtt>=0.11",
-    # No wheels for 3.13 yet; the database tests are skipped there.
+    # No wheels for 3.13 yet; set VTP_TEST_PG_URL to run the database tests against another server.
     "pgserver>=0.1; python_version < '3.13'",
 ]
 
