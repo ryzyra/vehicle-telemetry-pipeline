@@ -9,8 +9,11 @@ effectively-once storage.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 
@@ -132,14 +135,32 @@ class TelemetryStore:
 
 
 class Ingestor:
-    """Subscribes to every vehicle's telemetry and writes it to a :class:`TelemetryStore`."""
+    """Subscribes to every vehicle's telemetry and writes it to a :class:`TelemetryStore`.
 
-    def __init__(self, mqtt_url: str, store: TelemetryStore, client_id: str = "vtp-ingest", verbose: bool = True):
+    An MQTT broker discards messages that no subscription matches, so on a cold start nothing
+    published before ingest's first SUBACK can be recovered. ``subscribed`` (and ``ready_file``,
+    used as a container health check) lets deployments hold the gateways back until then. After
+    that, the persistent session queues everything for us, even while ingest is down.
+    """
+
+    def __init__(
+        self,
+        mqtt_url: str,
+        store: TelemetryStore,
+        client_id: str = "vtp-ingest",
+        verbose: bool = True,
+        ready_file: str | None = None,
+    ):
         import paho.mqtt.client as mqtt
 
         self.host, self.port = parse_mqtt_url(mqtt_url)
         self.store = store
         self.verbose = verbose
+        self.ready_file = ready_file
+        self.subscribed = threading.Event()
+        if ready_file:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(ready_file)
         self.written = self.duplicates = self.rows = 0
         self._last_report = 0.0
         # Persistent session + manual acks: the broker keeps (and redelivers) anything we have not
@@ -149,6 +170,7 @@ class Ingestor:
         )
         self.client.reconnect_delay_set(min_delay=1, max_delay=10)
         self.client.on_connect = self._on_connect
+        self.client.on_subscribe = self._on_subscribe
         self.client.on_message = self._on_message
 
     def _say(self, text: str) -> None:
@@ -162,6 +184,15 @@ class Ingestor:
         client.subscribe([("vtp/+/telemetry", 1), ("vtp/+/status", 1)])
         backend = "TimescaleDB" if self.store.timescale else "PostgreSQL"
         self._say(f"connected to mqtt://{self.host}:{self.port}, storing to {backend}")
+
+    def _on_subscribe(self, client, userdata, mid, reason_codes, properties) -> None:
+        if any(rc.is_failure for rc in reason_codes):
+            self._say(f"subscription refused: {reason_codes}")
+            return
+        if self.ready_file:
+            with open(self.ready_file, "w") as f:
+                f.write(f"{os.getpid()}\n")
+        self.subscribed.set()
 
     def _on_message(self, client, userdata, msg) -> None:
         _, vehicle_id, kind = msg.topic.split("/", 2)

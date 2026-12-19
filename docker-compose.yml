@@ -38,28 +38,40 @@ services:
 
   ingest:
     <<: *vtp
-    command: ["ingest"]
+    command: ["ingest", "--ready-file", "/tmp/ingest-subscribed"]
     depends_on:
       mosquitto:
         condition: service_started
       timescaledb:
         condition: service_healthy
+    # MQTT drops messages that no subscription matches, so vehicles wait for ingest's first
+    # SUBACK. From then on its persistent session queues their data even while ingest is down.
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ingest-subscribed"]
+      interval: 1s
+      timeout: 2s
+      retries: 90
 
   # Each vehicle runs the simulator + telematics gateway, with its outbox on a volume so
   # buffered data survives a container restart (like a TCU surviving an ignition cycle).
   ev-001:
     <<: *vtp
+    depends_on: &after-ingest
+      ingest:
+        condition: service_healthy
     command: ["gateway", "--simulate", "--vehicle-id", "EV-001", "--seed", "1", "--outbox", "/data/outbox.db"]
     volumes: ["ev-001:/data"]
 
   ev-002:
     <<: *vtp
+    depends_on: *after-ingest
     command: ["gateway", "--simulate", "--vehicle-id", "EV-002", "--seed", "2", "--outbox", "/data/outbox.db",
               "--fault", "battery_overheat@20"]
     volumes: ["ev-002:/data"]
 
   ev-003:
     <<: *vtp
+    depends_on: *after-ingest
     command: ["gateway", "--simulate", "--vehicle-id", "EV-003", "--seed", "3", "--outbox", "/data/outbox.db",
               "--fault", "bms_dropout@20-30", "--fault", "corrupt_frames@40-60", "--fault", "motor_overtemp@60"]
     volumes: ["ev-003:/data"]

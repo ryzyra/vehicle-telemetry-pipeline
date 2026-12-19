@@ -283,7 +283,8 @@ The tests cover:
 - Every Grafana panel query runs against a populated database, and the committed dashboard JSON matches
   the generator.
 
-CI runs on Ubuntu and Windows with Python 3.10 to 3.13. A separate job runs `docker compose up` and
+CI runs on Ubuntu and Windows with Python 3.10 to 3.13 (pgserver has no 3.13 build yet, so the database
+tests are skipped on 3.13). A separate job runs `docker compose up` and
 [`tests/test_stack.py`](tests/test_stack.py) against the real stack. That test stops the broker and
 restarts ingest, then checks for no lost batches, fault events in TimescaleDB, and the provisioned Grafana
 dashboard and datasource.
@@ -307,6 +308,11 @@ dashboard and datasource.
     broker redelivers.
   - The `(vehicle_id, seq)` primary key turns a redelivery into a no-op.
   - Gaps in the sequence show up as "Batches lost" on the dashboard.
+  - The one window the protocol can't cover is a cold start. A broker discards messages that no
+    subscription matches, so data published before ingest's first subscription is gone. The first CI run
+    against the real stack caught exactly this: the vehicles came up 3 s before ingest and lost their
+    first batches. Ingest now writes a ready file on SUBACK, and Compose holds the vehicles back until
+    that health check passes.
 - **Crash-only ingest.** If a database write fails, ingest exits without acknowledging, and Docker restarts
   it. There is no in-process retry logic that could hide errors.
 - **Bounded edge storage.** If the outbox fills up during a very long outage, the oldest batches are dropped

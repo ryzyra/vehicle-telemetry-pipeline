@@ -308,7 +308,7 @@ def cmd_ingest(args: argparse.Namespace) -> int:
 
     store = TelemetryStore(args.db)
     try:
-        Ingestor(args.mqtt, store).run_forever()
+        Ingestor(args.mqtt, store, ready_file=args.ready_file).run_forever()
     except KeyboardInterrupt:
         pass
     finally:
@@ -398,6 +398,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=os.environ.get("VTP_DB_URL", "postgresql://vtp:vtp@localhost:5432/telemetry"),
         help="PostgreSQL connection URL (env VTP_DB_URL)",
     )
+    p.add_argument("--ready-file", help="create this file once subscribed (container health check)")
     p.set_defaults(func=cmd_ingest)
     return parser
 

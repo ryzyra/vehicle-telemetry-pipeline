@@ -232,16 +232,21 @@ def broker():
 
 
 @pytest.fixture
-def ingest(broker, pg_url):
+def ingest(broker, pg_url, tmp_path):
     from vtp.ingest import Ingestor, TelemetryStore
 
     store = TelemetryStore(pg_url)
-    ingestor = Ingestor(f"mqtt://127.0.0.1:{broker.port}", store, client_id=f"ingest-{uuid.uuid4().hex[:6]}")
+    ready_file = tmp_path / "ingest-subscribed"
+    ready_file.write_text("stale")  # left over from a previous run; must not count as ready
+    ingestor = Ingestor(
+        f"mqtt://127.0.0.1:{broker.port}", store, client_id=f"ingest-{uuid.uuid4().hex[:6]}", ready_file=str(ready_file)
+    )
     ingestor.verbose = False
-    subscribed = threading.Event()
-    ingestor.client.on_subscribe = lambda *args: subscribed.set()
+    assert not ready_file.exists()
+    subscribed = ingestor.subscribed
     ingestor.start()
     assert subscribed.wait(10), "ingest did not subscribe"
+    assert ready_file.exists()
     yield ingestor
     ingestor.stop()
     store.close()
