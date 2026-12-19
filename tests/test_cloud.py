@@ -286,7 +286,8 @@ def test_link_dropout_loses_nothing_and_stores_nothing_twice(broker, ingest, pg_
     # 3) Coverage back: the backlog drains in order.
     proxy.restore()
     _wait_until(lambda: _stored_seqs(pg_url) == list(range(1, 21)), what="backlog to drain")
-    assert outbox.pending() == 0
+    # The broker may forward a batch to ingest before the gateway has processed its PUBACK.
+    _wait_until(lambda: outbox.pending() == 0, what="outbox to be acknowledged")
     assert (link.stats.connects, link.stats.disconnects) == (2, 1)
 
     # 4) Gateway restarts (e.g. ignition cycle) with data still buffered: the outbox file survives it.
