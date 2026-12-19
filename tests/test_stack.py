@@ -143,7 +143,7 @@ def test_each_injected_fault_raises_its_alert_once_and_before_the_dtc():
     assert all(n == 1 for rules in alerts.values() for n in rules.values()), f"an alert was raised twice: {alerts}"
     [(lead,)] = _query(
         "SELECT extract(epoch FROM e.time - a.raised_at) FROM alerts a JOIN events e USING (vehicle_id)"
-        " WHERE a.vehicle_id = 'EV-002' AND e.kind = 'dtc_set' AND e.detail LIKE 'P0A7E%'"
+        " WHERE a.vehicle_id = 'EV-002' AND e.kind = 'dtc_set' AND left(e.detail, 5) = 'P0A7E'"
     )
     assert lead > 20, f"hotspot alert only {lead:.0f} s ahead of the DTC"
 
