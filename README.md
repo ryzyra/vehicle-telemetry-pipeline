@@ -1,5 +1,7 @@
 # Vehicle Telemetry Pipeline
 
+[![CI](https://github.com/ryzyra/vehicle-telemetry-pipeline/actions/workflows/ci.yml/badge.svg)](https://github.com/ryzyra/vehicle-telemetry-pipeline/actions/workflows/ci.yml)
+
 An end-to-end connected-vehicle data pipeline, from CAN frames to a fleet dashboard.
 
 - A **simulator** acts as three ECUs (vehicle control, motor control, battery management) transmitting real
