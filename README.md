@@ -11,6 +11,9 @@ An end-to-end connected-vehicle data pipeline, from CAN frames to a fleet dashbo
 - An **edge gateway** downsamples and batches the decoded data and publishes it over **MQTT**, with a
   store-and-forward buffer so nothing is lost when connectivity drops.
 - An **ingest service** writes it to **TimescaleDB**, and **Grafana** shows the fleet live.
+- An **anomaly detection service** uses physics-based models to spot failing cooling systems and battery
+  modules **about a minute before the vehicle sets a DTC**. It was measured on 8 hours of simulated driving
+  with no false alarms.
 
 `docker compose up` starts three simulated EVs (two with injected faults) and the full cloud side.
 
@@ -68,6 +71,10 @@ EVENTS
 - **Edge downsampling.** The gateway sends signals at 10 Hz instead of the bus rate (up to 100 Hz), but
   always forwards events (timeouts, CRC errors, DTCs) immediately. About 18% of CAN frames become uplinked
   samples.
+- **Early warning before the DTC.** Explainable, model-based detectors raise alerts a median 38 s
+  (battery) and 73 s (motor) before the vehicle's own trouble code. That is 1.7x and 2.4x more warning
+  than a naive 80%-of-limit threshold, with 0 false alarms where the threshold raised 1. An evaluation
+  harness measures this on every change ([details](#anomaly-detection)).
 - **Pipeline observability.** The dashboard tracks end-to-end ingest latency, throughput, payload size, and
   lost batches (gaps in each vehicle's sequence numbers), alongside the vehicle signals.
 
@@ -125,6 +132,9 @@ flowchart LR
     end
     MQ[(Mosquitto<br/>MQTT broker)] -->|"vtp/+/telemetry<br/>persistent session"| ING[Ingest<br/>ack after commit]
     ING -->|COPY, idempotent on<br/>vehicle_id + seq| TS[(TimescaleDB<br/>hypertables)]
+    MQ -->|"vtp/+/telemetry<br/>persistent session"| DET[Detect<br/>per-vehicle models]
+    DET -->|"alerts + offset,<br/>one transaction"| TS
+    DET -->|"retained<br/>vtp/{id}/alerts/{rule}"| MQ
     TS --> G[Grafana]
 ```
 
@@ -139,6 +149,9 @@ flowchart LR
 | [`bus.py`](src/vtp/bus.py) | Maps short specs (`udp`, `virtual`, `socketcan:vcan0`, ...) to python-can buses |
 | [`gateway.py`](src/vtp/gateway.py) | Downsampling and batching, SQLite store-and-forward outbox, MQTT link with last will and in-order QoS 1 publishing |
 | [`ingest.py`](src/vtp/ingest.py) | MQTT subscriber, schema and TimescaleDB hypertables, idempotent batch writes |
+| [`anomaly.py`](src/vtp/anomaly.py) | Streaming detectors (battery hotspot, motor thermal-model residual, E2E error rate, comm loss) with hysteresis and explanations |
+| [`detect.py`](src/vtp/detect.py) | Cloud detection service: per-vehicle detectors, exactly-once processing, alert history, retained MQTT alerts |
+| [`evaluate.py`](src/vtp/evaluate.py) | Offline evaluation harness: detection rate, time to detect, warning before DTC, false alarms vs. a baseline |
 | [`build_dashboard.py`](deploy/grafana/build_dashboard.py) | Generates the Grafana dashboard JSON from code, so every query is tested |
 
 ## CAN matrix
@@ -164,11 +177,19 @@ docker compose up -d --build
 
 Then open http://localhost:3000. Three vehicles start driving:
 
-| Vehicle | Injected faults (seconds after start) |
-|---|---|
-| EV-001 | none |
-| EV-002 | battery over-temperature from 20 s (DTC `P0A7E` at about 60 °C) |
-| EV-003 | BMS drops off the bus 20–30 s, bit flips 40–60 s, motor over-temperature from 60 s (DTC `P0A2F`) |
+| Vehicle | Injected faults (seconds after start) | Expected alerts |
+|---|---|---|
+| EV-001 | none | none |
+| EV-002 | battery over-temperature from 20 s (DTC `P0A7E` at about 60 °C) | `battery_hotspot`, about 45 s before the DTC |
+| EV-003 | BMS drops off the bus 20–30 s, bit flips 40–60 s, motor over-temperature from 60 s (DTC `P0A2F`) | `comm_loss` and `e2e_errors` (both clear when the fault ends), `motor_cooling` about 70 s before the DTC |
+
+The "Anomaly detection" row of the dashboard lists each alert with its explanation and how much warning it
+gave, and the alerts are drawn as annotations on the charts. Alerts are also published as retained MQTT
+messages, so any client can subscribe to the current state:
+
+```bash
+mosquitto_sub -h localhost -t 'vtp/+/alerts/#' -v
+```
 
 To see store-and-forward working, stop the broker for a while and start it again. The "Batches lost" stat
 stays at 0 and the gap fills in:
@@ -192,6 +213,14 @@ pip install -e ".[dev]"
 ```bash
 vtp ingest --mqtt mqtt://localhost:1883 --db postgresql://user:pass@localhost:5432/telemetry
 vtp gateway --simulate --vehicle-id EV-001 --mqtt mqtt://localhost:1883 --fault battery_overheat@20
+```
+
+**Detection service and evaluation:**
+
+```bash
+vtp detect --mqtt mqtt://localhost:1883 --db postgresql://user:pass@localhost:5432/telemetry
+vtp evaluate --drives 50 --duration 600           # the table in "Anomaly detection" below
+vtp evaluate --drives 50 --model-error 1.3        # same, with the motor model deliberately 30% wrong
 ```
 
 **One-command demo** (simulator and decoder in one process, 10x speed, battery fault after 20 s, BMS dropout at 60 s):
@@ -249,6 +278,60 @@ Use `--fault NAME[@START[-END]]` (seconds of simulated time). You can repeat it.
 {"type": "event", "ts": 1797703289.059, "kind": "timeout", "msg": "BMS_PackStatus", "detail": "no frame for 360 ms (cycle 100 ms): lost communication with BMS"}
 ```
 
+## Anomaly detection
+
+A DTC tells you a component has *already* failed: the battery is at 60 °C, or the motor is at 150 °C and
+torque is being cut. The goal of Stage 4 is to warn **before** that, from the telemetry the fleet already
+sends.
+
+**Requirements**
+
+1. Catch every injected fault, and do it before the vehicle's own DTC wherever there is one.
+2. No false alarms on healthy drives, including hard acceleration, hills, and hot motors.
+3. Every alert explains itself: which metric, by how much, and the likely cause.
+4. Alerts have a lifecycle (raised, escalated from warning to critical, cleared) with hysteresis, so they don't flap.
+5. Exactly one alert per incident, even when the service restarts, messages are redelivered, or a
+   malformed message arrives.
+6. Measured, not asserted: a reproducible evaluation against a baseline. A small version runs in the test suite.
+
+**Detectors.** Each vehicle gets its own small set of streaming detectors
+([`anomaly.py`](src/vtp/anomaly.py)):
+
+| Rule | Signal | Why it works | Warning / critical |
+|---|---|---|---|
+| `battery_hotspot` | CellTempMax − CellTempMin | A healthy liquid-cooled pack stays within a few °C. A failing module opens the spread long before the hottest cell reaches the DTC limit. | 6 / 15 °C |
+| `motor_cooling` | Measured − predicted motor temperature | A first-order thermal model predicts motor temperature from torque, speed, and coolant temperature. If the motor runs hotter than physics allows, heat isn't leaving it, so the coolant loop has failed. This shows up while the temperature itself still looks normal, so a hard climb doesn't trigger it. | 8 / 25 °C beyond a ±30% model tolerance |
+| `comm_loss` | Message timeouts | An ECU stopped transmitting. | critical |
+| `e2e_errors` | CRC and alive-counter failures per 10 s | Wiring, EMI, or a failing transceiver. | 5 / 50 |
+
+**Results** (`vtp evaluate --drives 50 --duration 600`). There are 40 faulty drives and 10 healthy ones,
+each with its own seeded drive cycle. Each fault starts at a random time, and the driving before it counts as
+healthy time for false alarms:
+
+| Fault injected | Expected alert | Detected | Wrong-rule alerts | Time to detect (median / max) | Warning before DTC (median / min) | Naive 80%-of-limit threshold (median) |
+|---|---|---|---|---|---|---|
+| `battery_overheat` | `battery_hotspot` | 10/10 | 0 | 6.8 s / 7.5 s | 38 s / 29 s | 23 s |
+| `motor_overtemp` | `motor_cooling` | 10/10 | 0 | 9.6 s / 11.4 s | 73 s / 58 s | 31 s |
+| `bms_dropout` | `comm_loss` | 10/10 | 0 | 1.3 s / 1.3 s | no DTC | no DTC |
+| `corrupt_frames` | `e2e_errors` | 10/10 | 0 | 0.4 s / 1.9 s | no DTC | no DTC |
+
+False alarms: **0** in 3.0 h of healthy driving; the naive threshold baseline raised 1. On healthy
+drives the worst metric seen was 2.0 °C (battery spread) and 0.4 °C (motor residual), well under the
+warning levels of 6 and 8.
+
+**Robustness to model error.** A real thermal model is never exact. With the detector's motor parameters
+deliberately 30% wrong (`--model-error 0.7` and `1.3`), detection stays at 10/10, the median warning stays
+at 68–76 s, and there are still 0 false alarms.
+
+**Live service.** `vtp detect` subscribes to the same telemetry stream as ingest. For each batch, it
+updates that vehicle's detectors and then commits the alert changes together with the vehicle's
+last processed sequence number, in a single transaction. Only then does it acknowledge the MQTT message.
+- A redelivered batch is recognised by its sequence number and skipped.
+- After a restart, the service reloads the offsets and open alerts and carries on with the same alerts.
+- A gap in the stream (an outage the gateway couldn't buffer) resets the time-based detector state instead of
+  treating stale and fresh samples as continuous.
+- Malformed messages are counted, logged, and acknowledged instead of crashing the service.
+
 ## Performance
 
 `vtp bench --seconds 600` on a laptop (Python 3.12, single thread):
@@ -265,7 +348,7 @@ A single decoder process has headroom for several hundred vehicles' worth of thi
 ## Testing
 
 ```bash
-pytest -q          # 89 tests (the 5 Docker stack tests are skipped unless VTP_STACK_TEST=1)
+pytest -q          # 112 tests (the 6 Docker stack tests are skipped unless VTP_STACK_TEST=1)
 ruff check . && ruff format --check .
 ```
 
@@ -284,13 +367,21 @@ The tests cover:
 - No false timeouts when the simulator thread stalls (for example, under host CPU load).
 - Every Grafana panel query runs against a populated database, and the committed dashboard JSON matches
   the generator.
+- Each detector fires on its fault and stays silent on healthy drives, including hard climbs with a hot
+  motor. Hysteresis prevents flapping.
+- The detect service end to end:
+  - redelivered batches are skipped;
+  - a restart in the middle of a fault keeps the same alert, with no duplicate;
+  - malformed messages are rejected;
+  - retained MQTT alerts are published.
 
 CI runs on Ubuntu and Windows with Python 3.10 to 3.13, with the database tests pointed at the runner's own
 PostgreSQL through `VTP_TEST_PG_URL`. Locally they use pgserver instead, which has no Python 3.13 build yet,
 so on 3.13 they are skipped unless `VTP_TEST_PG_URL` is set. A separate job runs `docker compose up` and
 [`tests/test_stack.py`](tests/test_stack.py) against the real stack. That test stops the broker and
 restarts ingest, then checks for no lost batches, fault events in TimescaleDB, and the provisioned Grafana
-dashboard and datasource.
+dashboard and datasource. It also checks that each vehicle raises exactly its expected alerts, before the
+DTC, and that restarting `vtp detect` creates no duplicate alerts.
 
 ## Design decisions
 
@@ -324,6 +415,19 @@ dashboard and datasource.
   from the wall clock during silence so timeouts still fire. The in-process simulator's timestamps already
   are the bus, so that is disabled there. Otherwise a host CPU stall raised false "lost communication"
   alarms on healthy vehicles; a test pins this.
+- **Detectors are explainable models, not a black box.** With no labelled failure data, a trained
+  classifier would only learn the simulator. A physical residual (measured − predicted) generalizes, can be
+  tuned with one number, and produces a reason an engineer can act on ("motor 140 °C hotter than the thermal
+  model predicts: suspect coolant pump").
+- **Live testing found three bugs that unit tests missed.** Each is now pinned by a test:
+  - A retained non-telemetry MQTT message crashed the detector, so malformed messages are now rejected and
+    acknowledged.
+  - Grafana silently dropped every alert annotation after an open alert (NULL end time).
+  - Restarting `vtp detect` mid-fault cleared the motor alert and raised a duplicate. After a restart the
+    thermal model seeds itself at the current, already-hot temperature, so for about one time constant the
+    residual reads low. The detector now still allows a raise during that warm-up (about 3 time constants,
+    roughly 100 s) but holds off clearing until the model has re-converged. A restored alert also keeps
+    its recorded worst value.
 - **The dashboard is code.** `build_dashboard.py` generates `fleet.json`. Tests run every panel query and
   fail if the committed JSON is out of date.
 
@@ -333,8 +437,8 @@ dashboard and datasource.
 - [x] Stage 2: Edge gateway that batches decoded signals and publishes them to MQTT, with
   store-and-forward when connectivity drops
 - [x] Stage 3: Ingest into TimescaleDB, with a Grafana fleet dashboard
-- [ ] Stage 4: Anomaly detection (for example cell temperature drift and a growing cell temperature spread
-  before a DTC is set), with alerts
+- [x] Stage 4: Model-based anomaly detection with early warning before DTCs, an evaluation harness,
+  and a detection service with exactly-once alerts
 - [ ] Stage 5: Fleet simulation (N vehicles) and load testing
 
 ## Disclaimer

@@ -11,6 +11,7 @@ from datetime import datetime
 import cantools
 
 from vtp import dtc
+from vtp.anomaly import CRITICAL, Alert
 from vtp.decoder import BusEvent, TelemetryDecoder
 
 RESET, BOLD, DIM = "\x1b[0m", "\x1b[1m", "\x1b[2m"
@@ -41,6 +42,7 @@ class Dashboard:
         self.title = title
         self.refresh_s = refresh_s
         self.events: deque[BusEvent] = deque(maxlen=10)
+        self.alerts: dict[tuple[str, float], Alert] = {}
         self._last_render = 0.0
         self._last_counts = {name: 0 for name in decoder.stats}
         self._rates = {name: 0.0 for name in decoder.stats}
@@ -52,6 +54,11 @@ class Dashboard:
 
     def record(self, event: BusEvent) -> None:
         self.events.append(event)
+
+    def record_alert(self, alert: Alert) -> None:
+        self.alerts[(alert.rule, alert.raised_at)] = alert
+        while len(self.alerts) > 6:
+            self.alerts.pop(next(iter(self.alerts)))
 
     def maybe_render(self) -> None:
         now = time.perf_counter()
@@ -115,6 +122,19 @@ class Dashboard:
             "",
             f"{BOLD}DTCs{RESET} {RED if d.active_dtcs else GREEN}{dtcs}{RESET}   "
             f"{BOLD}MIL{RESET} {RED + 'ON' if mil_on else GREEN + 'off'}{RESET}",
+            "",
+            f"{BOLD}ANOMALY ALERTS{RESET} {DIM}(model-based early warning, before the ECU sets a DTC){RESET}",
+        ]
+        if not self.alerts:
+            lines.append(f"{GREEN}  none{RESET}")
+        for a in reversed(self.alerts.values()):
+            if a.open:
+                color = RED if a.severity == CRITICAL else YELLOW
+                state = f"{color}{a.severity.upper():<9}{RESET}"
+            else:
+                state = f"{GREEN}{'cleared':<9}{RESET}"
+            lines.append(f"  {_clock(a.raised_at)}  {state}{a.rule:<17}{a.detail}")
+        lines += [
             "",
             f"{BOLD}EVENTS{RESET}",
         ]

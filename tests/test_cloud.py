@@ -348,3 +348,100 @@ def test_cli_gateway_simulator_stall_is_not_reported_as_bus_timeout(broker, inge
     assert main(args) == 0
     _wait_until(lambda: len(_stored_seqs(pg_url, "EV-STALL")) == 3, what="3 batches")
     assert _query(pg_url, "SELECT count(*) FROM events WHERE vehicle_id = 'EV-STALL'") == [(0,)]
+
+
+# --- anomaly detection service ---------------------------------------------------------------
+
+
+def _start_detector(broker, pg_url, client_id: str):
+    from vtp.detect import AlertStore, DetectorService
+
+    service = DetectorService(f"mqtt://127.0.0.1:{broker.port}", AlertStore(pg_url), client_id=client_id, verbose=False)
+    service.start()
+    assert service.subscribed.wait(10), "detector did not subscribe"
+    return service
+
+
+def _stop_detector(service) -> None:
+    service.stop()
+    service.store.close()
+
+
+def _retained_alerts(broker, vehicle_id: str = "EV-T") -> dict[str, dict]:
+    import paho.mqtt.client as mqtt
+
+    got: dict[str, dict] = {}
+    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"viewer-{uuid.uuid4().hex[:6]}")
+    client.on_message = lambda c, u, m: got.__setitem__(m.topic.rsplit("/", 1)[1], json.loads(m.payload))
+    client.on_connect = lambda c, u, f, rc, p: c.subscribe(f"vtp/{vehicle_id}/alerts/#", qos=1)
+    client.connect("127.0.0.1", broker.port)
+    client.loop_start()
+    time.sleep(1.0)
+    client.loop_stop()
+    client.disconnect()
+    return got
+
+
+def test_detector_service_commits_alerts_exactly_once_across_redelivery_and_restart(broker, pg_url, tmp_path):
+    """Battery hotspot (stays open) and a BMS dropout (raised then cleared), with a detector
+    restart mid-drive while the vehicle keeps sending."""
+    import paho.mqtt.client as mqtt
+
+    client_id = f"detect-{uuid.uuid4().hex[:6]}"
+    service = _start_detector(broker, pg_url, client_id)
+    outbox = Outbox(str(tmp_path / "outbox.db"))
+    link = MqttLink(f"mqtt://127.0.0.1:{broker.port}", "EV-T", outbox, verbose=False).start()
+    batches = _batches(60, faults=["battery_overheat@5", "bms_dropout@20-25"])
+    offset = lambda: _query(pg_url, "SELECT seq FROM detector_offsets WHERE vehicle_id = 'EV-T'")  # noqa: E731
+
+    for b in batches[:30]:
+        outbox.put(b)
+    _wait_until(lambda: offset() == [(30,)], what="detector to process 30 batches")
+    alerts = _query(
+        pg_url,
+        "SELECT rule, severity, extract(epoch FROM raised_at), cleared_at IS NULL FROM alerts ORDER BY raised_at",
+    )
+    assert [(rule, is_open) for rule, _, _, is_open in alerts] == [("battery_hotspot", True), ("comm_loss", False)]
+    assert 20 < alerts[1][2] < 22, "comm_loss raised ~1.4 s after the dropout began"
+    retained = _retained_alerts(broker)
+    assert retained["battery_hotspot"]["cleared_at"] is None
+    assert retained["comm_loss"]["cleared_at"] is not None
+
+    # Redelivery of an already-committed batch (e.g. ack lost) changes nothing.
+    raw = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"replay-{uuid.uuid4().hex[:6]}")
+    raw.connect("127.0.0.1", broker.port)
+    raw.loop_start()
+    raw.publish("vtp/EV-T/telemetry", json.dumps({"seq": 12, **batches[11]}), qos=1).wait_for_publish(5)
+    _wait_until(lambda: service.duplicates == 1, what="duplicate to be skipped")
+    # Poison messages are skipped and acked rather than crashing the service.
+    raw.publish("vtp/EV-T/telemetry", b"not json", qos=1).wait_for_publish(5)
+    raw.publish("vtp/EV-T/telemetry", b'{"seq": 31}', qos=1).wait_for_publish(5)
+    _wait_until(lambda: service.rejected == 2, what="malformed messages to be rejected")
+    assert offset() == [(30,)]
+    raw.loop_stop()
+    raw.disconnect()
+
+    # Detector goes down; the vehicle keeps sending. Mosquitto queues these for the persistent
+    # session; amqtt (the test broker) drops sessions on disconnect, so here they arrive as a gap.
+    # Either way the open hotspot alert must carry on as the same row rather than being raised again.
+    _stop_detector(service)
+    for b in batches[30:45]:
+        outbox.put(b)
+    _wait_until(lambda: outbox.pending() == 0, what="gateway to deliver while detector is down")
+    service = _start_detector(broker, pg_url, client_id)
+    for b in batches[45:]:
+        outbox.put(b)
+    _wait_until(lambda: offset() == [(len(batches),)], what="detector to catch up")
+    link.stop()
+    outbox.close()
+
+    rows = _query(
+        pg_url,
+        "SELECT rule, count(*), max(severity), max(extract(epoch FROM updated_at))"
+        " FROM alerts GROUP BY rule ORDER BY 1",
+    )
+    assert [r[:3] for r in rows] == [("battery_hotspot", 1, "critical"), ("comm_loss", 1, "critical")]
+    assert rows[0][3] >= 45, "the restored detector keeps updating the pre-restart alert"
+    assert service.duplicates == 0
+    assert service.processed in (len(batches) - 30, len(batches) - 45)
+    _stop_detector(service)

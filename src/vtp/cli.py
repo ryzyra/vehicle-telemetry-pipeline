@@ -1,4 +1,4 @@
-"""Command-line entry point: ``vtp simulate | decode | demo | gateway | ingest | bench``."""
+"""Command-line entry point: ``vtp simulate | decode | demo | gateway | ingest | detect | evaluate | bench``."""
 
 from __future__ import annotations
 
@@ -41,14 +41,20 @@ def _make_simulator(args: argparse.Namespace, db) -> Simulator:
 
 
 class _Output:
-    """Routes decoder results to a JSONL stream, a dashboard, or plain event lines."""
+    """Routes decoder results to a JSONL stream, a dashboard, or plain event lines, and through
+    the anomaly detector."""
 
-    def __init__(self, jsonl: IO[str] | None, dashboard=None, print_events: bool = True):
+    def __init__(self, jsonl: IO[str] | None, dashboard=None, print_events: bool = True, vehicle_id: str = "local"):
+        from vtp.anomaly import AnomalyDetector
+
         self.jsonl = jsonl
         self.dashboard = dashboard
         self.print_events = print_events
+        self.detector = AnomalyDetector(vehicle_id)
 
     def emit(self, results: Iterable[DecodedFrame | BusEvent]) -> None:
+        from vtp.anomaly import format_alert
+
         for r in results:
             if self.jsonl:
                 self.jsonl.write(json.dumps(r.to_dict()) + "\n")
@@ -56,10 +62,20 @@ class _Output:
                 if self.dashboard:
                     self.dashboard.record(r)
                 elif self.print_events:
-                    clock = datetime.fromtimestamp(r.timestamp).strftime("%H:%M:%S.%f")[:-3]
-                    print(f"[{clock}] {r.kind:<15} {r.message or '':<22} {r.detail}", file=sys.stderr)
+                    print(f"[{_clock(r.timestamp)}] {r.kind:<15} {r.message or '':<22} {r.detail}", file=sys.stderr)
+            for alert in self.detector.observe(r):
+                if self.jsonl:
+                    self.jsonl.write(json.dumps({"type": "alert", **alert.to_dict()}) + "\n")
+                if self.dashboard:
+                    self.dashboard.record_alert(alert)
+                elif self.print_events:
+                    print(f"[{_clock(alert.updated_at)}] ALERT {format_alert(alert, _clock)}", file=sys.stderr)
         if self.dashboard:
             self.dashboard.maybe_render()
+
+
+def _clock(ts: float) -> str:
+    return datetime.fromtimestamp(ts).strftime("%H:%M:%S.%f")[:-3]
 
 
 def _open_jsonl(path: str | None) -> IO[str] | None:
@@ -316,6 +332,37 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_detect(args: argparse.Namespace) -> int:
+    """Cloud side: MQTT telemetry -> anomaly detectors -> alerts table + retained MQTT alert topics."""
+    from vtp.detect import AlertStore, DetectorService
+
+    store = AlertStore(args.db)
+    try:
+        DetectorService(args.mqtt, store, ready_file=args.ready_file).run_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        store.close()
+    return 0
+
+
+def cmd_evaluate(args: argparse.Namespace) -> int:
+    from vtp.evaluate import plan, render, run_all, summarize
+
+    if args.drives < 1 or args.duration < 120:
+        raise ValueError("need at least 1 drive of at least 120 s")
+    jobs = plan(args.drives, args.duration, args.seed, args.model_error)
+    t = time.perf_counter()
+    results = run_all(jobs, args.workers)
+    hours = args.drives * args.duration / 3600
+    print(
+        f"{args.drives} drives x {args.duration:g} s ({hours:.1f} h simulated, motor model error "
+        f"x{args.model_error:g}) in {time.perf_counter() - t:.0f} s\n"
+    )
+    print(render(summarize(results)))
+    return 0
+
+
 def cmd_bench(args: argparse.Namespace) -> int:
     db = load_dbc(args.dbc)
     sim = Simulator(db, seed=args.seed)
@@ -393,13 +440,29 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("ingest", help="cloud side: write MQTT telemetry into TimescaleDB/PostgreSQL")
     p.add_argument("--mqtt", default=mqtt_default, help="broker URL (env VTP_MQTT_URL)")
-    p.add_argument(
-        "--db",
-        default=os.environ.get("VTP_DB_URL", "postgresql://vtp:vtp@localhost:5432/telemetry"),
-        help="PostgreSQL connection URL (env VTP_DB_URL)",
-    )
+    db_default = os.environ.get("VTP_DB_URL", "postgresql://vtp:vtp@localhost:5432/telemetry")
+    p.add_argument("--db", default=db_default, help="PostgreSQL connection URL (env VTP_DB_URL)")
     p.add_argument("--ready-file", help="create this file once subscribed (container health check)")
     p.set_defaults(func=cmd_ingest)
+
+    p = sub.add_parser("detect", help="cloud side: anomaly detection on MQTT telemetry -> alerts table + MQTT")
+    p.add_argument("--mqtt", default=mqtt_default, help="broker URL (env VTP_MQTT_URL)")
+    p.add_argument("--db", default=db_default, help="PostgreSQL connection URL (env VTP_DB_URL)")
+    p.add_argument("--ready-file", help="create this file once subscribed (container health check)")
+    p.set_defaults(func=cmd_detect)
+
+    p = sub.add_parser("evaluate", help="score the anomaly detectors on simulated drives with injected faults")
+    p.add_argument("--drives", type=int, default=50, help="number of simulated drives")
+    p.add_argument("--duration", type=float, default=600, help="seconds per drive")
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument(
+        "--model-error",
+        type=float,
+        default=1.0,
+        help="scale the detector's motor cooling model by this factor to test robustness (1.0 = exact)",
+    )
+    p.add_argument("--workers", type=int, default=None, help="parallel processes (default: CPU count)")
+    p.set_defaults(func=cmd_evaluate)
     return parser
 
 

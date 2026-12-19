@@ -1,4 +1,4 @@
-"""End-to-end test of the Docker Compose stack: 3 vehicles -> Mosquitto -> ingest -> TimescaleDB -> Grafana.
+"""End-to-end test of the Docker Compose stack: 3 vehicles -> Mosquitto -> ingest + detect -> TimescaleDB -> Grafana.
 
 Run against a live stack (CI does this in the ``stack`` job)::
 
@@ -107,6 +107,45 @@ def test_fault_injection_reaches_the_database():
         lambda: _query("SELECT 1 FROM events WHERE vehicle_id = 'EV-002' AND kind = 'dtc_set' LIMIT 1"),
         150,
     )
+
+
+EXPECTED_ALERTS = {
+    "EV-001": set(),  # healthy
+    "EV-002": {"battery_hotspot"},
+    "EV-003": {"comm_loss", "e2e_errors", "motor_cooling"},
+}
+
+
+def _alerts() -> dict[str, dict[str, int]]:
+    out: dict[str, dict[str, int]] = {v: {} for v in VEHICLES}
+    for vehicle, rule, n in _query("SELECT vehicle_id, rule, count(*) FROM alerts GROUP BY 1, 2"):
+        out[vehicle][rule] = n
+    return out
+
+
+def test_each_injected_fault_raises_its_alert_once_and_before_the_dtc():
+    _wait_for(
+        "alerts for every injected fault",
+        lambda: {v: set(r) for v, r in _alerts().items()} == EXPECTED_ALERTS,
+        timeout=180,
+    )
+    # A detector crash/restart resumes from its committed offsets: it neither re-raises nor misses data.
+    _compose("restart", "detect")
+    _wait_for(
+        "detector to catch up after restart",
+        lambda: _query(
+            "SELECT bool_and(o.seq >= b.max_seq) FROM detector_offsets o JOIN"
+            " (SELECT vehicle_id, max(seq) - 3 AS max_seq FROM batches GROUP BY 1) b USING (vehicle_id)"
+        )[0][0],
+    )
+    alerts = _alerts()
+    assert {v: set(r) for v, r in alerts.items()} == EXPECTED_ALERTS
+    assert all(n == 1 for rules in alerts.values() for n in rules.values()), f"an alert was raised twice: {alerts}"
+    [(lead,)] = _query(
+        "SELECT extract(epoch FROM e.time - a.raised_at) FROM alerts a JOIN events e USING (vehicle_id)"
+        " WHERE a.vehicle_id = 'EV-002' AND e.kind = 'dtc_set' AND e.detail LIKE 'P0A7E%'"
+    )
+    assert lead > 20, f"hotspot alert only {lead:.0f} s ahead of the DTC"
 
 
 def test_dashboard_sql_runs_on_timescaledb():

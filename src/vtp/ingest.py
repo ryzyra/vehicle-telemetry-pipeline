@@ -17,6 +17,7 @@ import threading
 import time
 from datetime import datetime, timezone
 
+from vtp.detect import ensure_schema as ensure_alert_schema
 from vtp.gateway import parse_mqtt_url
 
 SCHEMA = """
@@ -86,6 +87,8 @@ class TelemetryStore:
                     raise
                 time.sleep(1)
         self.conn.execute(SCHEMA)
+        # The dashboard also reads the detector's alert tables; create them even if detect isn't running yet.
+        ensure_alert_schema(self.conn)
         available = self.conn.execute("SELECT 1 FROM pg_available_extensions WHERE name = 'timescaledb'").fetchone()
         self.timescale = available is not None
         if self.timescale:

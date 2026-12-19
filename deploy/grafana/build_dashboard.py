@@ -25,6 +25,65 @@ WHERE kind = 'dtc_set'
 ORDER BY set_at DESC
 """
 
+# Each anomaly alert, plus the first time the ECU set the matching DTC while the alert was open:
+# the alert's head start over the vehicle's own diagnostics.
+ALERTS_WITH_LEAD = """
+SELECT a.*, extract(epoch FROM d.time - a.raised_at) AS lead_s
+FROM alerts a
+LEFT JOIN LATERAL (
+    SELECT e.time FROM events e
+    WHERE e.vehicle_id = a.vehicle_id AND e.kind = 'dtc_set' AND split_part(e.detail, ' ', 1) = a.dtc
+      AND e.time >= a.raised_at AND (a.cleared_at IS NULL OR e.time <= a.cleared_at)
+    ORDER BY e.time LIMIT 1
+) d ON true
+WHERE a.vehicle_id IN ($vehicle)
+"""
+
+ALERTS_TABLE = f"""
+SELECT raised_at AS raised, vehicle_id AS vehicle, rule, severity,
+       CASE WHEN cleared_at IS NULL THEN 'OPEN' ELSE 'cleared' END AS state,
+       lead_s AS "warning before DTC", dtc AS "DTC", detail
+FROM ({ALERTS_WITH_LEAD}) a
+WHERE $__timeFilter(raised_at) OR cleared_at IS NULL
+ORDER BY cleared_at IS NULL DESC, raised_at DESC LIMIT 200
+"""
+
+ALERT_STATS = [
+    (
+        "Open anomaly alerts",
+        "SELECT count(*) FROM alerts WHERE cleared_at IS NULL AND vehicle_id IN ($vehicle)",
+        "none",
+        [(0, "green"), (1, "red")],
+    ),
+    (
+        "Median warning before DTC",
+        f"SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY lead_s) FROM ({ALERTS_WITH_LEAD}) a"
+        " WHERE lead_s IS NOT NULL AND $__timeFilter(raised_at)",
+        "s",
+        [(0, "blue")],
+    ),
+]
+
+ANNOTATIONS = [
+    (
+        "Anomaly alerts",
+        "orange",
+        # timeend must never be NULL: Grafana drops the remaining annotations after a NULL one.
+        # An open alert is drawn as a point at raised_at; a cleared one as a region.
+        "SELECT raised_at AS time, coalesce(cleared_at, raised_at) AS timeend, vehicle_id || ' ' || rule || ' ('"
+        " || severity || CASE WHEN cleared_at IS NULL THEN ', open' ELSE ', cleared' END || '): ' || detail AS text,"
+        " vehicle_id AS tags\nFROM alerts\n"
+        "WHERE raised_at < $__timeTo() AND coalesce(cleared_at, now()) > $__timeFrom() AND vehicle_id IN ($vehicle)\n"
+        "ORDER BY 1",
+    ),
+    (
+        "DTCs set by the vehicle",
+        "red",
+        "SELECT time, vehicle_id || ' DTC ' || detail AS text, vehicle_id AS tags\nFROM events\n"
+        "WHERE kind = 'dtc_set' AND $__timeFilter(time) AND vehicle_id IN ($vehicle)\nORDER BY 1",
+    ),
+]
+
 STATS = [
     ("Vehicles online", "SELECT count(*) FROM vehicles WHERE status = 'online'", "none", [(0, "red"), (1, "green")]),
     ("Active DTCs", f"SELECT count(*) FROM ({ACTIVE_DTCS}) d", "none", [(0, "green"), (1, "red")]),
@@ -100,7 +159,7 @@ def build() -> dict:
              "gridPos": {"x": 0, "y": y, "w": 24, "h": 1}}
         )  # fmt: skip
 
-    for i, (title, sql, unit, steps) in enumerate(STATS):
+    def stat(title: str, sql: str, unit: str, steps: list, x: int, y: int) -> None:
         add(
             {
                 "type": "stat",
@@ -110,6 +169,7 @@ def build() -> dict:
                     "defaults": {
                         "unit": unit,
                         "decimals": 1 if unit in ("s", "percent") else 0,
+                        "noValue": "-",
                         "thresholds": thresholds(steps),
                     },
                     "overrides": [],
@@ -121,13 +181,85 @@ def build() -> dict:
                     "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": False},
                 },
             },  # fmt: skip
-            x=i * 4,
-            y=0,
+            x=x,
+            y=y,
             w=4,
             h=4,
         )
 
-    row("Vehicle signals", 4)
+    for i, (title, sql, unit, steps) in enumerate(STATS):
+        stat(title, sql, unit, steps, x=i * 4, y=0)
+
+    row("Anomaly detection: model-based early warning, before the vehicle sets a DTC", 4)
+    for i, (title, sql, unit, steps) in enumerate(ALERT_STATS):
+        stat(title, sql, unit, steps, x=0, y=5 + i * 4)
+    add(
+        {
+            "type": "table",
+            "title": "Anomaly alerts",
+            "targets": [target(ALERTS_TABLE, "table")],
+            "fieldConfig": {
+                "defaults": {},
+                "overrides": [
+                    {
+                        "matcher": {"id": "byName", "options": "warning before DTC"},
+                        "properties": [
+                            {"id": "unit", "value": "suffix: s"},
+                            {"id": "decimals", "value": 0},
+                            {"id": "noValue", "value": "-"},
+                        ],
+                    },
+                    {
+                        "matcher": {"id": "byName", "options": "severity"},
+                        "properties": [
+                            {"id": "custom.cellOptions", "value": {"type": "color-text"}},
+                            {
+                                "id": "mappings",
+                                "value": [
+                                    {
+                                        "type": "value",
+                                        "options": {
+                                            "critical": {"color": "red", "index": 0},
+                                            "warning": {"color": "orange", "index": 1},
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "matcher": {"id": "byName", "options": "state"},
+                        "properties": [
+                            {"id": "custom.cellOptions", "value": {"type": "color-text"}},
+                            {
+                                "id": "mappings",
+                                "value": [
+                                    {
+                                        "type": "value",
+                                        "options": {
+                                            "OPEN": {"color": "red", "index": 0},
+                                            "cleared": {"color": "green", "index": 1},
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "matcher": {"id": "byName", "options": "detail"},
+                        "properties": [{"id": "custom.width", "value": 760}],
+                    },
+                ],
+            },  # fmt: skip
+            "options": {"showHeader": True},
+        },
+        x=4,
+        y=5,
+        w=20,
+        h=8,
+    )
+
+    row("Vehicle signals", 13)
     for i, (title, signal, unit, red) in enumerate(SIGNALS):
         steps = [(None, "transparent")] + ([(red, "red")] if red is not None else [])
         add(
@@ -152,16 +284,16 @@ def build() -> dict:
                 "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}},
             },
             x=(i % 2) * 12,
-            y=5 + (i // 2) * 8,
+            y=14 + (i // 2) * 8,
             w=12,
             h=8,
         )
 
-    row("Diagnostics", 29)
+    row("Diagnostics", 38)
     add(
         {"type": "table", "title": "Active diagnostic trouble codes", "targets": [target(ACTIVE_DTCS, "table")],
          "fieldConfig": {"defaults": {}, "overrides": []}, "options": {"showHeader": True}},
-        x=0, y=30, w=9, h=9,
+        x=0, y=39, w=9, h=9,
     )  # fmt: skip
     add(
         {
@@ -178,12 +310,12 @@ def build() -> dict:
             "options": {"showHeader": True, "sortBy": [{"displayName": "time", "desc": True}]},
         },
         x=9,
-        y=30,
+        y=39,
         w=15,
         h=9,
     )
 
-    row("Pipeline health", 39)
+    row("Pipeline health", 48)
     add(
         {
             "type": "timeseries",
@@ -201,7 +333,7 @@ def build() -> dict:
             "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}},
         },
         x=0,
-        y=40,
+        y=49,
         w=12,
         h=8,
     )
@@ -221,7 +353,7 @@ def build() -> dict:
             "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}},
         },
         x=12,
-        y=40,
+        y=49,
         w=12,
         h=8,
     )
@@ -251,6 +383,18 @@ def build() -> dict:
                     "includeAll": True,
                     "current": {"selected": True, "text": ["All"], "value": ["$__all"]},
                 }
+            ]
+        },
+        "annotations": {
+            "list": [
+                {
+                    "name": name,
+                    "datasource": DS,
+                    "enable": True,
+                    "iconColor": color,
+                    "target": {**target(sql, "table"), "refId": "Anno"},
+                }
+                for name, color, sql in ANNOTATIONS
             ]
         },
         "panels": panels,
