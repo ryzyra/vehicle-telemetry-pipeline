@@ -1,12 +1,20 @@
 # Vehicle Telemetry Pipeline
 
-An electric-vehicle CAN bus **simulator** and telematics **decoder**. The simulator acts as three ECUs
-(vehicle control, motor control, battery management) transmitting real CAN frames on a virtual bus. The
-decoder plays the role of the vehicle's telematics unit: it validates every frame, decodes raw bytes into
-physical signals using a DBC file, detects lost communication, and tracks diagnostic trouble codes.
+An end-to-end connected-vehicle data pipeline, from CAN frames to a fleet dashboard.
 
-This is stage 1 of a larger pipeline. Later stages stream the decoded output to the cloud for storage,
-dashboards, and anomaly detection (see [Roadmap](#roadmap)).
+- A **simulator** acts as three ECUs (vehicle control, motor control, battery management) transmitting real
+  CAN frames on a virtual bus.
+- A **decoder** plays the vehicle's telematics unit: it validates every frame, decodes raw bytes into
+  physical signals using a DBC file, detects lost communication, and tracks diagnostic trouble codes.
+- An **edge gateway** downsamples and batches the decoded data and publishes it over **MQTT**, with a
+  store-and-forward buffer so nothing is lost when connectivity drops.
+- An **ingest service** writes it to **TimescaleDB**, and **Grafana** shows the fleet live.
+
+`docker compose up` starts three simulated EVs (two with injected faults) and the full cloud side.
+
+![Grafana fleet dashboard](docs/dashboard.png)
+
+The same decoder also runs standalone in a terminal:
 
 ```
 VTP demo   bus time 12:01:40.040   frames 22,090 (221/s)   Ctrl+C to stop
@@ -51,6 +59,15 @@ EVENTS
   The same code runs on Linux SocketCAN (`vcan0`) or real USB-CAN hardware.
 - **Interoperable logs.** Recordings use standard formats (candump `.log`, Vector `.asc`/`.blf`) and can be
   replayed through the decoder.
+- **No data loss across outages.** Each gateway keeps an on-disk outbox and deletes a batch only after the
+  broker acknowledges it. The ingest service acknowledges a message only after the database commit, and
+  duplicate deliveries are ignored. Tests cut the network mid-stream and restart the gateway, then check that
+  every batch arrived exactly once.
+- **Edge downsampling.** The gateway sends signals at 10 Hz instead of the bus rate (up to 100 Hz), but
+  always forwards events (timeouts, CRC errors, DTCs) immediately. About 18% of CAN frames become uplinked
+  samples.
+- **Pipeline observability.** The dashboard tracks end-to-end ingest latency, throughput, payload size, and
+  lost batches (gaps in each vehicle's sequence numbers), alongside the vehicle signals.
 
 ## How a vehicle communicates
 
@@ -94,6 +111,21 @@ flowchart LR
     TO --> OUT
 ```
 
+From the telematics unit to the cloud (`vtp gateway` and `vtp ingest`):
+
+```mermaid
+flowchart LR
+    subgraph V1["Each vehicle (container)"]
+        SIM[Simulator] -->|CAN| DEC2[Decoder]
+        DEC2 --> B[Batcher<br/>10 Hz downsample,<br/>1 s windows]
+        B --> OB[(SQLite outbox)]
+        OB -->|QoS 1, ack after PUBACK| MQ
+    end
+    MQ[(Mosquitto<br/>MQTT broker)] -->|"vtp/+/telemetry<br/>persistent session"| ING[Ingest<br/>ack after commit]
+    ING -->|COPY, idempotent on<br/>vehicle_id + seq| TS[(TimescaleDB<br/>hypertables)]
+    TS --> G[Grafana]
+```
+
 | Module | Responsibility |
 |---|---|
 | [`vehicle_model.py`](src/vtp/vehicle_model.py) | Scripted driver, longitudinal dynamics, battery electrical and thermal models, DTC logic, torque derating |
@@ -103,6 +135,9 @@ flowchart LR
 | [`dtc.py`](src/vtp/dtc.py) | SAE J2012 two-byte DTC encoding (`0x0A7E` <-> `P0A7E`) |
 | [`dashboard.py`](src/vtp/dashboard.py) | Live terminal dashboard (ANSI, no extra dependencies) |
 | [`bus.py`](src/vtp/bus.py) | Maps short specs (`udp`, `virtual`, `socketcan:vcan0`, ...) to python-can buses |
+| [`gateway.py`](src/vtp/gateway.py) | Downsampling and batching, SQLite store-and-forward outbox, MQTT link with last will and in-order QoS 1 publishing |
+| [`ingest.py`](src/vtp/ingest.py) | MQTT subscriber, schema and TimescaleDB hypertables, idempotent batch writes |
+| [`build_dashboard.py`](deploy/grafana/build_dashboard.py) | Generates the Grafana dashboard JSON from code, so every query is tested |
 
 ## CAN matrix
 
@@ -119,12 +154,42 @@ that the DBC layout matches these positions.
 
 ## Quick start
 
+### Full fleet pipeline (Docker)
+
+```bash
+docker compose up -d --build
+```
+
+Then open http://localhost:3000. Three vehicles start driving:
+
+| Vehicle | Injected faults (seconds after start) |
+|---|---|
+| EV-001 | none |
+| EV-002 | battery over-temperature from 20 s (DTC `P0A7E` at about 60 °C) |
+| EV-003 | BMS drops off the bus 20–30 s, bit flips 40–60 s, motor over-temperature from 60 s (DTC `P0A2F`) |
+
+To see store-and-forward working, stop the broker for a while and start it again. The "Batches lost" stat
+stays at 0 and the gap fills in:
+
+```bash
+docker compose stop mosquitto && sleep 30 && docker compose start mosquitto
+```
+
+### Local install
+
 Requires Python 3.10+.
 
 ```bash
 python -m venv .venv
 # Windows: .venv\Scripts\activate    macOS/Linux: source .venv/bin/activate
 pip install -e ".[dev]"
+```
+
+**Cloud side without Docker** (needs any MQTT broker and PostgreSQL; TimescaleDB is optional):
+
+```bash
+vtp ingest --mqtt mqtt://localhost:1883 --db postgresql://user:pass@localhost:5432/telemetry
+vtp gateway --simulate --vehicle-id EV-001 --mqtt mqtt://localhost:1883 --fault battery_overheat@20
 ```
 
 **One-command demo** (simulator and decoder in one process, 10x speed, battery fault after 20 s, BMS dropout at 60 s):
@@ -198,7 +263,7 @@ A single decoder process has headroom for several hundred vehicles' worth of thi
 ## Testing
 
 ```bash
-pytest -q          # 79 tests
+pytest -q          # 89 tests (the 5 Docker stack tests are skipped unless VTP_STACK_TEST=1)
 ruff check . && ruff format --check .
 ```
 
@@ -211,8 +276,17 @@ The tests cover:
 - Message rates matching cycle times.
 - Each fault scenario end to end.
 - A full CLI round trip: record a log, replay it, and check the JSONL output.
+- Gateway to database with a real MQTT broker and PostgreSQL in-process (amqtt and pgserver, no Docker):
+  the network is cut mid-stream through a TCP proxy and the gateway is restarted, then the test checks
+  that sequence numbers are contiguous with no duplicate rows.
+- No false timeouts when the simulator thread stalls (for example, under host CPU load).
+- Every Grafana panel query runs against a populated database, and the committed dashboard JSON matches
+  the generator.
 
-CI runs on Ubuntu and Windows with Python 3.10 to 3.13.
+CI runs on Ubuntu and Windows with Python 3.10 to 3.13. A separate job runs `docker compose up` and
+[`tests/test_stack.py`](tests/test_stack.py) against the real stack. That test stops the broker and
+restarts ingest, then checks for no lost batches, fault events in TimescaleDB, and the provisioned Grafana
+dashboard and datasource.
 
 ## Design decisions
 
@@ -225,13 +299,31 @@ CI runs on Ubuntu and Windows with Python 3.10 to 3.13.
   "lost communication" alarms on a floating-point edge. A test pins this behavior.
 - **The DBC defines the messages.** Cycle times, senders, scaling, and value tables come from the DBC.
   The simulator only maps model state to signal names.
+- **At-least-once delivery plus idempotent writes.** True exactly-once delivery over MQTT is not
+  practical, so the system retries until acknowledged and deduplicates at the database:
+  - Each gateway numbers its batches with a sequence number that is never reused, even across restarts.
+  - Each batch is published with QoS 1 and removed from the outbox only after the broker acknowledges it.
+  - Ingest uses a persistent session with manual acknowledgement, so a crash before the commit means the
+    broker redelivers.
+  - The `(vehicle_id, seq)` primary key turns a redelivery into a no-op.
+  - Gaps in the sequence show up as "Batches lost" on the dashboard.
+- **Crash-only ingest.** If a database write fails, ingest exits without acknowledging, and Docker restarts
+  it. There is no in-process retry logic that could hide errors.
+- **Bounded edge storage.** If the outbox fills up during a very long outage, the oldest batches are dropped
+  first and counted, so the gateway never runs out of disk.
+- **Simulated time is authoritative in simulate mode.** With a real bus, the gateway extrapolates bus time
+  from the wall clock during silence so timeouts still fire. The in-process simulator's timestamps already
+  are the bus, so that is disabled there. Otherwise a host CPU stall raised false "lost communication"
+  alarms on healthy vehicles; a test pins this.
+- **The dashboard is code.** `build_dashboard.py` generates `fleet.json`. Tests run every panel query and
+  fail if the committed JSON is out of date.
 
 ## Roadmap
 
 - [x] Stage 1: CAN simulator, E2E-protected frames, decoder, timeouts, DTCs, log record and replay
-- [ ] Stage 2: Edge gateway that batches decoded signals and publishes them to MQTT or Kafka, with
+- [x] Stage 2: Edge gateway that batches decoded signals and publishes them to MQTT, with
   store-and-forward when connectivity drops
-- [ ] Stage 3: Stream processing into TimescaleDB, with Grafana dashboards per vehicle
+- [x] Stage 3: Ingest into TimescaleDB, with a Grafana fleet dashboard
 - [ ] Stage 4: Anomaly detection (for example cell temperature drift and a growing cell temperature spread
   before a DTC is set), with alerts
 - [ ] Stage 5: Fleet simulation (N vehicles) and load testing

@@ -16,7 +16,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff>=0.5"]
+cloud = ["paho-mqtt>=2.0", "psycopg[binary]>=3.1"]
+# amqtt (in-process MQTT broker) and pgserver (embedded PostgreSQL) let the cloud tests run without Docker.
+dev = ["vehicle-telemetry-pipeline[cloud]", "pytest>=8", "ruff>=0.5", "amqtt>=0.11", "pgserver>=0.1"]
 
 [project.scripts]
 vtp = "vtp.cli:main"
@@ -26,6 +28,8 @@ packages = ["src/vtp"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["stack: end-to-end tests against the running Docker Compose stack (set VTP_STACK_TEST=1)"]
+filterwarnings = ["ignore::DeprecationWarning:amqtt.*"]
 
 [tool.ruff]
 line-length = 120

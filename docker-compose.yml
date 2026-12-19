@@ -1,0 +1,87 @@
+# Full pipeline: 3 simulated EVs -> MQTT -> ingest -> TimescaleDB -> Grafana.
+#   docker compose up -d --build      then open http://localhost:3000
+x-vtp: &vtp
+  build: .
+  image: vtp:latest
+  restart: unless-stopped
+  environment:
+    VTP_MQTT_URL: mqtt://mosquitto:1883
+    VTP_DB_URL: postgresql://vtp:vtp@timescaledb:5432/telemetry
+  depends_on:
+    mosquitto:
+      condition: service_started
+
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2
+    restart: unless-stopped
+    ports: ["1883:1883"]
+    volumes:
+      - ./deploy/mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - mosquitto-data:/mosquitto/data
+
+  timescaledb:
+    image: timescale/timescaledb:latest-pg16
+    restart: unless-stopped
+    ports: ["5432:5432"]
+    environment:
+      POSTGRES_USER: vtp
+      POSTGRES_PASSWORD: vtp
+      POSTGRES_DB: telemetry
+    volumes:
+      - tsdb-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vtp -d telemetry"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  ingest:
+    <<: *vtp
+    command: ["ingest"]
+    depends_on:
+      mosquitto:
+        condition: service_started
+      timescaledb:
+        condition: service_healthy
+
+  # Each vehicle runs the simulator + telematics gateway, with its outbox on a volume so
+  # buffered data survives a container restart (like a TCU surviving an ignition cycle).
+  ev-001:
+    <<: *vtp
+    command: ["gateway", "--simulate", "--vehicle-id", "EV-001", "--seed", "1", "--outbox", "/data/outbox.db"]
+    volumes: ["ev-001:/data"]
+
+  ev-002:
+    <<: *vtp
+    command: ["gateway", "--simulate", "--vehicle-id", "EV-002", "--seed", "2", "--outbox", "/data/outbox.db",
+              "--fault", "battery_overheat@20"]
+    volumes: ["ev-002:/data"]
+
+  ev-003:
+    <<: *vtp
+    command: ["gateway", "--simulate", "--vehicle-id", "EV-003", "--seed", "3", "--outbox", "/data/outbox.db",
+              "--fault", "bms_dropout@20-30", "--fault", "corrupt_frames@40-60", "--fault", "motor_overtemp@60"]
+    volumes: ["ev-003:/data"]
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    restart: unless-stopped
+    ports: ["3000:3000"]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/fleet.json
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+
+volumes:
+  mosquitto-data:
+  tsdb-data:
+  ev-001:
+  ev-002:
+  ev-003:
